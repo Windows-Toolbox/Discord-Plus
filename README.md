@@ -17,7 +17,7 @@ Add the folder in the Toolbox (**Add program…**, or **Get programs**). Everyth
 its step-by-step instructions, what is shown, the preview – is on the program's page there.
 
 Without the Toolbox the program runs too: a double-click starts it, and after a moment it shows a tray icon of its
-own (status, “Show call status”, Quit). Its settings then stand in `data\settings.json`.
+own (status, “Show call status”, Start with Windows, Check for updates, Quit). Its settings then stand in `data\settings.json`.
 
 - Works only with the Discord app on this PC (not in the browser).
 - The program never asks in Discord by itself – only “Connect” on its page does. Nothing pops up mid-game.

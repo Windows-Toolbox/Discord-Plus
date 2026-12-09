@@ -81,19 +81,28 @@ fn read_frame(from: &mut impl Read) -> Result<(u32, Value), Error> {
     Ok((op, serde_json::from_slice(&body).unwrap_or(Value::Null)))
 }
 
+/// What a connection reads from and writes to: the named pipe – in the tests a pretend Discord.
+pub trait Pipe: Read + Write {}
+impl<T: Read + Write> Pipe for T {}
+
 /// A connection to the running Discord app. Used by one thread only.
 pub struct Connection {
     pub client_id: String,
-    pipe: File,
+    pipe: Box<dyn Pipe>,
     nonce: u64,
 }
 
 impl Connection {
     /// `Error::Gone` if Discord is not running, `Error::Discord` if it does not accept the client id.
     pub fn open(client_id: &str) -> Result<Connection, Error> {
-        let pipe = (0..10)
+        let pipe: File = (0..10)
             .find_map(|n| std::fs::OpenOptions::new().read(true).write(true).open(format!(r"\\.\pipe\discord-ipc-{n}")).ok())
             .ok_or_else(|| Error::Gone("Discord is not running (no discord-ipc pipe)".into()))?;
+        Connection::start(Box::new(pipe), client_id)
+    }
+
+    /// The handshake on a pipe that is open already.
+    pub fn start(pipe: Box<dyn Pipe>, client_id: &str) -> Result<Connection, Error> {
         let mut c = Connection { client_id: client_id.to_string(), pipe, nonce: 0 };
         c.pipe.write_all(&frame(HANDSHAKE, &json!({"v": 1, "client_id": client_id})))?;
         let (op, answer) = read_frame(&mut c.pipe)?;
@@ -188,18 +197,50 @@ fn read_token(status: u32, body: &str) -> Result<Token, Error> {
 /// Exchanges a code or a refresh token for a token at discord.com. `Error::Discord` carries Discord's reason,
 /// `Error::Gone` means: no internet.
 pub fn token(client_id: &str, client_secret: &str, grant: Grant) -> Result<Token, Error> {
-    let mut fields = vec![("client_id", client_id), ("client_secret", client_secret)];
-    match grant {
-        Grant::Code(code) => fields.extend([("grant_type", "authorization_code"), ("code", code), ("redirect_uri", REDIRECT_URI)]),
-        Grant::Refresh(token) => fields.extend([("grant_type", "refresh_token"), ("refresh_token", token)]),
-    }
+    let fields = token_fields(client_id, client_secret, &grant);
     let answer = kit::http::post_form(TOKEN_URL, &fields, 1024 * 1024).map_err(|e| Error::Gone(format!("discord.com cannot be reached: {e}")))?;
     read_token(answer.status, &answer.text())
 }
 
+/// The form a token request sends.
+fn token_fields<'a>(client_id: &'a str, client_secret: &'a str, grant: &Grant<'a>) -> Vec<(&'static str, &'a str)> {
+    let mut fields = vec![("client_id", client_id), ("client_secret", client_secret)];
+    match *grant {
+        Grant::Code(code) => fields.extend([("grant_type", "authorization_code"), ("code", code), ("redirect_uri", REDIRECT_URI)]),
+        Grant::Refresh(token) => fields.extend([("grant_type", "refresh_token"), ("refresh_token", token)]),
+    }
+    fields
+}
+
+#[cfg(test)]
+pub mod pretend;
+
 #[cfg(test)]
 mod tests {
+    use super::pretend::{self, CLIENT_ID, SECRET, World};
     use super::*;
+
+    /// A pipe that answers with exactly these bytes, whatever is written to it.
+    struct Answers(std::io::Cursor<Vec<u8>>);
+
+    impl Read for Answers {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+
+    impl Write for Answers {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn answering(bytes: Vec<u8>) -> Box<dyn Pipe> {
+        Box::new(Answers(std::io::Cursor::new(bytes)))
+    }
 
     #[test]
     fn frames() {
@@ -226,5 +267,160 @@ mod tests {
         assert!(refused(401, r#"{"error":"invalid_client"}"#).contains("invalid_client"));
         assert!(refused(503, "<html>").contains("HTTP 503"));
         assert!(refused(200, "{}").contains("no token"));
+    }
+
+    #[test]
+    fn odd_answers_of_discord_com() {
+        // Without a refresh token and without a lifetime: the token is still good, it only cannot be renewed.
+        let t = read_token(200, r#"{"access_token":"a"}"#).unwrap();
+        assert_eq!((t.refresh_token, t.expires_in), (None, 0));
+        // Numbers where text belongs, text where a number belongs.
+        assert!(read_token(200, r#"{"access_token":5}"#).is_err());
+        assert_eq!(read_token(200, r#"{"access_token":"a","expires_in":"soon"}"#).unwrap().expires_in, 0);
+        // The description wins over the short reason; an empty answer still names the status.
+        assert!(read_token(400, r#"{"error":"invalid_grant","error_description":"Refresh token expired"}"#).err().unwrap().to_string().ends_with("Refresh token expired"));
+        assert!(read_token(500, "").err().unwrap().to_string().contains("HTTP 500"));
+        assert!(matches!(read_token(429, "{}"), Err(Error::Discord { code: None, .. })), "discord.com's no is no lost connection");
+        // A 2xx other than 200 counts as an answer as well.
+        assert_eq!(read_token(201, r#"{"access_token":"b"}"#).unwrap().access_token, "b");
+    }
+
+    #[test]
+    fn what_a_token_request_sends() {
+        let code = token_fields("1", "s", &Grant::Code("c"));
+        assert_eq!(code, [("client_id", "1"), ("client_secret", "s"), ("grant_type", "authorization_code"), ("code", "c"), ("redirect_uri", "http://localhost")]);
+        let refresh = token_fields("1", "s", &Grant::Refresh("r"));
+        assert_eq!(refresh, [("client_id", "1"), ("client_secret", "s"), ("grant_type", "refresh_token"), ("refresh_token", "r")]);
+    }
+
+    /// Frames that are not quite what they should be.
+    #[test]
+    fn broken_frames() {
+        // A body that is no JSON is read as Null (the frame itself is fine, the stream stays in step).
+        let mut bytes = vec![1, 0, 0, 0, 3, 0, 0, 0];
+        bytes.extend(b"{x}");
+        bytes.extend(frame(FRAME, &json!(1)));
+        let mut stream = &bytes[..];
+        assert_eq!(read_frame(&mut stream).unwrap(), (FRAME, Value::Null));
+        assert_eq!(read_frame(&mut stream).unwrap(), (FRAME, json!(1)), "the next frame is read correctly");
+        // A body shorter than its length, a head shorter than 8 bytes, nothing at all.
+        for cut in [&[1u8, 0, 0, 0, 10, 0, 0, 0, b'{'][..], &[1, 0, 0][..], &[][..]] {
+            let mut stream = cut;
+            assert!(matches!(read_frame(&mut stream), Err(Error::Gone(_))), "{cut:?}");
+        }
+        // The largest length allowed is still read; an empty body too.
+        let mut empty = &[2u8, 0, 0, 0, 0, 0, 0, 0][..];
+        assert_eq!(read_frame(&mut empty).unwrap(), (CLOSE, Value::Null));
+        let mut just_too_long = &[1u8, 0, 0, 0, 0x01, 0x00, 0x00, 0x01][..]; // 16 MB + 1
+        assert_eq!(read_frame(&mut just_too_long).err().unwrap().to_string(), "Discord sent something that is no message");
+        // The length counts bytes, not characters.
+        assert_eq!(u32::from_le_bytes(frame(FRAME, &json!("äö"))[4..8].try_into().unwrap()), 6);
+    }
+
+    #[test]
+    fn the_handshake() {
+        let world = World::new();
+        let c = pretend::open(&world, CLIENT_ID).unwrap();
+        assert_eq!(c.client_id, CLIENT_ID);
+        // Discord does not know the client id: it closes with code 4000.
+        assert_eq!(pretend::open(&world, "999").err(), Some(Error::Discord { message: "Invalid Client ID".into(), code: Some(4000) }));
+        world.borrow_mut().running = false;
+        assert!(matches!(pretend::open(&world, CLIENT_ID), Err(Error::Gone(_))));
+
+        // Answers to the handshake that are not READY.
+        let answer = |bytes: Vec<u8>| Connection::start(answering(bytes), "1").err().unwrap();
+        assert_eq!(answer(frame(FRAME, &json!({"evt": "SOMETHING"}))), Error::Discord { message: "Discord refused the connection".into(), code: None });
+        assert_eq!(answer(frame(CLOSE, &json!({"evt": "READY"}))), Error::Discord { message: "Discord refused the connection".into(), code: None }, "CLOSE is never a yes");
+        assert_eq!(answer(frame(FRAME, &json!("READY"))), Error::Discord { message: "Discord refused the connection".into(), code: None });
+        assert!(matches!(answer(vec![]), Error::Gone(_)), "Discord hung up at once");
+    }
+
+    #[test]
+    fn commands_and_their_answers() {
+        let world = World::new();
+        world.borrow_mut().chatty = true;
+        let mut c = pretend::open(&world, CLIENT_ID).unwrap();
+        // Not signed in yet: Discord's error comes with its code.
+        assert_eq!(c.voice_channel(), Err(Error::Discord { message: "Not authenticated or invalid scope".into(), code: Some(4006) }));
+        assert_eq!(c.authenticate("wrong").err().unwrap(), Error::Discord { message: "Invalid access token".into(), code: Some(4009) });
+
+        // AUTHORIZE asks for exactly these scopes, with the client id.
+        let code = c.authorize().unwrap();
+        let (cmd, args) = world.borrow().sent.last().cloned().unwrap();
+        assert_eq!((cmd.as_str(), &args), ("AUTHORIZE", &json!({"client_id": CLIENT_ID, "scopes": ["rpc", "identify"]})));
+        // Events, answers to someone else's nonce and pings in between are skipped – every ping answered.
+        let pongs = world.borrow().pongs;
+        assert_eq!(pongs, 3, "one ping before every answer so far");
+
+        let t = pretend::token(&world, CLIENT_ID, SECRET, Grant::Code(&code)).unwrap();
+        let me = c.authenticate(&t.access_token).unwrap();
+        assert_eq!((&me["user"]["id"], &me["application"]["name"]), (&json!(pretend::ME), &json!("Phone call")));
+        assert_eq!(c.voice_channel().unwrap(), Value::Null, "in no call");
+        world.borrow_mut().channel = json!({"id": "5", "type": 1});
+        assert_eq!(c.voice_channel().unwrap()["id"], "5");
+        world.borrow_mut().guilds.insert("7".into(), "My server".into());
+        assert_eq!(c.guild("7").unwrap()["name"], "My server");
+        assert_eq!(c.guild("8").err().unwrap(), Error::Discord { message: "Invalid guild".into(), code: Some(4003) });
+        assert_eq!(world.borrow().sent.last().unwrap().1, json!({"guild_id": "8", "timeout": 5}));
+
+        // SET_ACTIVITY names this program's pid; None clears the activity (no "activity" at all).
+        c.set_activity(Some(&json!({"details": "In a call"}))).unwrap();
+        c.set_activity(None).unwrap();
+        let pid = std::process::id();
+        assert_eq!(world.borrow().activities(), [&json!({"pid": pid, "activity": {"details": "In a call"}}), &json!({"pid": pid})]);
+    }
+
+    #[test]
+    fn errors_while_talking() {
+        let world = World::new();
+        let mut c = pretend::open(&world, CLIENT_ID).unwrap();
+        // The user clicks "Cancel" in Discord.
+        world.borrow_mut().authorizes = false;
+        assert!(matches!(c.authorize(), Err(Error::Discord { code: Some(5000), .. })));
+
+        // AUTHORIZE without a code in the answer.
+        let mut bytes = frame(FRAME, &json!({"evt": "READY"}));
+        bytes.extend(frame(FRAME, &json!({"nonce": format!("{}-1", std::process::id()), "data": {}})));
+        let mut c2 = Connection::start(answering(bytes), "1").unwrap();
+        assert_eq!(c2.authorize(), Err(Error::Discord { message: "Discord gave no code".into(), code: None }));
+        // An ERROR without message or code; then the stream has ended.
+        let nonce = |n: u64| format!("{}-{n}", std::process::id());
+        let mut bytes = frame(FRAME, &json!({"evt": "READY"}));
+        bytes.extend(frame(FRAME, &json!({"nonce": nonce(1), "evt": "ERROR", "data": null})));
+        let mut c3 = Connection::start(answering(bytes), "1").unwrap();
+        assert_eq!(c3.voice_channel(), Err(Error::Discord { message: "unknown error".into(), code: None }));
+        assert!(matches!(c3.voice_channel(), Err(Error::Gone(_))), "no more answers = the connection is gone");
+        // An answer with a body that is no JSON never matches the nonce: it is skipped like an event.
+        let mut bytes = frame(FRAME, &json!({"evt": "READY"}));
+        bytes.extend([1, 0, 0, 0, 1, 0, 0, 0, b'?']);
+        bytes.extend(frame(FRAME, &json!({"nonce": nonce(1), "data": {"id": "1"}})));
+        let mut c4 = Connection::start(answering(bytes), "1").unwrap();
+        assert_eq!(c4.voice_channel().unwrap(), json!({"id": "1"}));
+
+        // Discord closes the connection while a command waits: the reason is kept.
+        world.borrow_mut().close_on = Some("GET_SELECTED_VOICE_CHANNEL");
+        assert_eq!(c.voice_channel(), Err(Error::Gone("Discord is shutting down".into())));
+        // Writing to a pipe that is closed.
+        assert!(matches!(c.set_activity(None), Err(Error::Gone(_))));
+        // The connection breaks without a word.
+        let mut c = pretend::open(&world, CLIENT_ID).unwrap();
+        world.borrow_mut().hang_up_on = Some("SET_ACTIVITY");
+        assert!(matches!(c.set_activity(None), Err(Error::Gone(_))));
+    }
+
+    #[test]
+    fn the_pretend_discord_com() {
+        let world = World::new();
+        // The secret must fit; a code counts once; a refresh token too.
+        assert!(pretend::token(&world, CLIENT_ID, "wrong", Grant::Code("x")).err().unwrap().to_string().contains("invalid_client"));
+        world.borrow_mut().codes.push("c".into());
+        let t = pretend::token(&world, CLIENT_ID, SECRET, Grant::Code("c")).unwrap();
+        assert!(pretend::token(&world, CLIENT_ID, SECRET, Grant::Code("c")).is_err());
+        let r = t.refresh_token.unwrap();
+        assert!(pretend::token(&world, CLIENT_ID, SECRET, Grant::Refresh(&r)).is_ok());
+        assert!(pretend::token(&world, CLIENT_ID, SECRET, Grant::Refresh(&r)).is_err());
+        world.borrow_mut().internet = false;
+        assert!(matches!(pretend::token(&world, CLIENT_ID, SECRET, Grant::Refresh("r2")), Err(Error::Gone(_))));
+        assert_eq!(world.borrow().requests, ["code:x", "code:c", "code:c", "refresh:r1", "refresh:r1", "refresh:r2"]);
     }
 }

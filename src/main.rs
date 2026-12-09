@@ -140,6 +140,46 @@ fn save_login(login: &Login) {
     }
 }
 
+/// The content of `login.json`; a broken file counts as no sign-in.
+fn read_login(text: &str) -> Login {
+    serde_json::from_str(text).unwrap_or_default()
+}
+
+/// What the worker needs from outside itself: the Discord app, discord.com, the clock, the log and the file with
+/// the sign-in. The tests put a pretend one in its place (`discord::pretend`).
+trait Outside {
+    fn open(&mut self, client_id: &str) -> Result<Connection, Error>;
+    fn token(&mut self, client_id: &str, client_secret: &str, grant: Grant) -> Result<discord::Token, Error>;
+    fn now(&self) -> u64;
+    fn save_login(&mut self, login: &Login);
+    fn log(&mut self, text: &str);
+}
+
+/// The real outside.
+struct Real;
+
+impl Outside for Real {
+    fn open(&mut self, client_id: &str) -> Result<Connection, Error> {
+        Connection::open(client_id)
+    }
+
+    fn token(&mut self, client_id: &str, client_secret: &str, grant: Grant) -> Result<discord::Token, Error> {
+        discord::token(client_id, client_secret, grant)
+    }
+
+    fn now(&self) -> u64 {
+        now()
+    }
+
+    fn save_login(&mut self, login: &Login) {
+        save_login(login);
+    }
+
+    fn log(&mut self, text: &str) {
+        app::log(text);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Phase {
     Starting,
@@ -340,17 +380,22 @@ struct Session {
     shown: Option<Value>,
     login: Login,
     report: Report,
+    outside: Box<dyn Outside>,
 }
 
 impl Session {
     fn new() -> Session {
-        let login = std::fs::read_to_string(login_file()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-        Session { conn: None, signed_in: false, me: None, connect_error: None, offline: false, servers: BTreeMap::new(), call: None, shown: None, login, report: Report::starting() }
+        let login = std::fs::read_to_string(login_file()).map(|s| read_login(&s)).unwrap_or_default();
+        Session::with(Box::new(Real), login)
+    }
+
+    fn with(outside: Box<dyn Outside>, login: Login) -> Session {
+        Session { conn: None, signed_in: false, me: None, connect_error: None, offline: false, servers: BTreeMap::new(), call: None, shown: None, login, report: Report::starting(), outside }
     }
 
     fn say(&mut self, phase: Phase, message: String, channel: Option<&Channel>) {
         if phase == Phase::Failed && message != self.report.message {
-            app::log(&message);
+            self.outside.log(&message);
         }
         let heard = self.signed_in.then(|| activity::channel_text(channel));
         self.report = Report { phase, message, heard, user: self.login.user.clone(), app: self.login.app.clone() };
@@ -363,7 +408,7 @@ impl Session {
             self.disconnect();
         }
         if self.conn.is_none() {
-            self.conn = Some(Connection::open(client_id)?);
+            self.conn = Some(self.outside.open(client_id)?);
             self.signed_in = false;
             self.shown = None;
         }
@@ -384,8 +429,8 @@ impl Session {
         if let Some(refresh) = token.refresh_token {
             self.login.refresh_token = refresh;
         }
-        self.login.expires = now() + token.expires_in;
-        save_login(&self.login);
+        self.login.expires = self.outside.now() + token.expires_in;
+        self.outside.save_login(&self.login);
     }
 
     /// A new token through the refresh token (without asking in Discord). `false`: "Connect" is needed again.
@@ -393,7 +438,7 @@ impl Session {
         if self.login.refresh_token.is_empty() {
             return false;
         }
-        match discord::token(s.client_id.trim(), s.client_secret.trim(), Grant::Refresh(&self.login.refresh_token)) {
+        match self.outside.token(s.client_id.trim(), s.client_secret.trim(), Grant::Refresh(&self.login.refresh_token)) {
             Ok(token) => {
                 self.offline = false;
                 self.save_token(s, token);
@@ -402,14 +447,14 @@ impl Session {
             // Discord's own "no": expired or revoked – connect anew.
             Err(Error::Discord { message, .. }) => {
                 self.offline = false;
-                app::log(&format!("refreshing the token: {message}"));
+                self.outside.log(&format!("refreshing the token: {message}"));
                 self.login.access_token.clear();
                 false
             }
             // No internet: the token is kept and tried again later.
             Err(Error::Gone(message)) => {
                 if !self.offline {
-                    app::log(&format!("refreshing the token: {message}"));
+                    self.outside.log(&format!("refreshing the token: {message}"));
                 }
                 self.offline = true;
                 false
@@ -427,7 +472,7 @@ impl Session {
         if (&self.login.user, &self.login.app) != (&name, &app) {
             self.login.user = name;
             self.login.app = app;
-            save_login(&self.login);
+            self.outside.save_login(&self.login);
         }
     }
 
@@ -438,7 +483,7 @@ impl Session {
         if self.login.client_id != s.client_id.trim() || self.login.access_token.is_empty() {
             return Ok(false);
         }
-        if self.login.expires.saturating_sub(now()) < 24 * 3600 && !self.refresh(s) && self.login.access_token.is_empty() {
+        if self.login.expires.saturating_sub(self.outside.now()) < 24 * 3600 && !self.refresh(s) && self.login.access_token.is_empty() {
             return Ok(false);
         }
         let token = self.login.access_token.clone();
@@ -447,7 +492,7 @@ impl Session {
                 self.signed_in_as(&answer);
                 return Ok(true);
             }
-            Err(Error::Discord { message, .. }) => app::log(&format!("Discord refused the token ({message}) – it is renewed")),
+            Err(Error::Discord { message, .. }) => self.outside.log(&format!("Discord refused the token ({message}) – it is renewed")),
             Err(gone) => return Err(gone),
         }
         if !self.refresh(s) {
@@ -474,7 +519,7 @@ impl Session {
         publish(&self.report);
         let signed = (|| {
             let code = self.connect(s)?.authorize()?;
-            let token = discord::token(s.client_id.trim(), s.client_secret.trim(), Grant::Code(&code))?;
+            let token = self.outside.token(s.client_id.trim(), s.client_secret.trim(), Grant::Code(&code))?;
             let access = token.access_token.clone();
             self.save_token(s, token);
             let answer = self.connect(s)?.authenticate(&access)?;
@@ -482,12 +527,15 @@ impl Session {
             Ok::<(), Error>(())
         })();
         match signed {
-            Ok(()) => app::log(&format!("connected to Discord as {}", self.login.user)),
+            Ok(()) => {
+                let text = format!("connected to Discord as {}", self.login.user);
+                self.outside.log(&text);
+            }
             Err(e) => {
                 if matches!(e, Error::Gone(_)) {
                     self.disconnect();
                 }
-                app::log(&format!("connecting failed: {e}"));
+                self.outside.log(&format!("connecting failed: {e}"));
                 self.connect_error = Some(e.to_string());
             }
         }
@@ -495,8 +543,19 @@ impl Session {
 
     fn sign_out(&mut self) {
         self.login = Login { client_id: self.login.client_id.clone(), ..Default::default() };
-        save_login(&self.login);
+        self.outside.save_login(&self.login);
         self.disconnect();
+    }
+
+    /// One turn of the worker: first what the page asked for, then a step. Returns how long to wait.
+    fn round(&mut self, s: &Settings, orders: Vec<Order>, publish: &dyn Fn(&Report)) -> Duration {
+        for order in orders {
+            match order {
+                Order::Connect => self.authorize(s, publish),
+                Order::SignOut => self.sign_out(),
+            }
+        }
+        self.step(s)
     }
 
     /// One round: where is the user right now, and does the display in Discord fit? Returns how long to wait.
@@ -564,7 +623,7 @@ impl Session {
         match channel {
             None => self.call = None,
             // A new call: the duration counts from now.
-            Some(c) if self.call.as_ref().is_none_or(|(id, _)| id != &c.id) => self.call = Some((c.id.clone(), now())),
+            Some(c) if self.call.as_ref().is_none_or(|(id, _)| id != &c.id) => self.call = Some((c.id.clone(), self.outside.now())),
             Some(_) => {}
         }
         let new = activity::activity(channel, s, self.call.as_ref().map_or(0, |(_, start)| *start));
@@ -602,13 +661,7 @@ fn work(rt: Runtime<Plus>) {
         publish(&session.report);
         while rt.running() {
             let (settings, orders) = rt.with(|p, s| (s.clone(), std::mem::take(&mut p.orders)));
-            for order in orders {
-                match order {
-                    Order::Connect => session.authorize(&settings, &publish),
-                    Order::SignOut => session.sign_out(),
-                }
-            }
-            let wait = session.step(&settings);
+            let wait = session.round(&settings, orders, &publish);
             publish(&session.report);
             // Ends early when a setting changes, a button is pressed or the program is stopped.
             rt.sleep(wait);
@@ -742,9 +795,10 @@ mod tests {
     /// id is not used.
     #[test]
     fn a_session_without_discord() {
-        plus(false);
-        let mut session = Session { conn: None, signed_in: false, me: None, connect_error: None, offline: false, servers: BTreeMap::new(), call: None, shown: None, login: Login::default(), report: Report::starting() };
+        let mut t = Test::new(Login::default());
+        let session = &mut t.session;
         assert_eq!(session.step(&Settings::default()), WAIT);
+        assert_eq!(t.world.borrow().opened, 0, "without credentials Discord is not even looked for");
         assert_eq!(session.report.phase, Phase::Setup);
         session.login = Login { client_id: "other".into(), access_token: "a".into(), ..Default::default() };
         let s = Settings { client_id: "mine".into(), client_secret: "x".into(), ..Default::default() };
@@ -756,5 +810,525 @@ mod tests {
         assert_eq!(session.why_signed_out(), (Phase::Offline, "discord.com cannot be reached – the sign-in is renewed as soon as the internet is back".to_string()));
         session.connect_error = Some("x".into());
         assert_eq!(session.why_signed_out().0, Phase::Failed);
+    }
+
+    // ---------- the worker against a pretend Discord (discord::pretend) ----------
+
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use discord::pretend::{self, CLIENT_ID, ME, SECRET, Shared, World};
+    use serde_json::json;
+
+    /// The time the tests start at (Unix seconds).
+    const START: u64 = 1_800_000_000;
+    const DAY: u64 = 24 * 3600;
+    const WEEK: u64 = 7 * DAY;
+
+    /// What the pretend outside notes down besides Discord.
+    #[derive(Default)]
+    struct Notes {
+        now: u64,
+        saved: Vec<Login>,
+        logged: Vec<String>,
+    }
+
+    struct Pretend {
+        world: Shared,
+        notes: Rc<RefCell<Notes>>,
+    }
+
+    impl Outside for Pretend {
+        fn open(&mut self, client_id: &str) -> Result<Connection, Error> {
+            pretend::open(&self.world, client_id)
+        }
+        fn token(&mut self, client_id: &str, client_secret: &str, grant: Grant) -> Result<discord::Token, Error> {
+            pretend::token(&self.world, client_id, client_secret, grant)
+        }
+        fn now(&self) -> u64 {
+            self.notes.borrow().now
+        }
+        fn save_login(&mut self, login: &Login) {
+            self.notes.borrow_mut().saved.push(login.clone());
+        }
+        fn log(&mut self, text: &str) {
+            self.notes.borrow_mut().logged.push(text.to_string());
+        }
+    }
+
+    struct Test {
+        world: Shared,
+        notes: Rc<RefCell<Notes>>,
+        session: Session,
+        s: Settings,
+    }
+
+    impl Test {
+        /// A session that starts with `login` from the file; Discord runs, the internet works.
+        fn new(login: Login) -> Test {
+            plus(false);
+            let world = World::new();
+            let notes = Rc::new(RefCell::new(Notes { now: START, ..Default::default() }));
+            let session = Session::with(Box::new(Pretend { world: world.clone(), notes: notes.clone() }), login);
+            Test { world, notes, session, s: Settings { client_id: CLIENT_ID.into(), client_secret: SECRET.into(), ..Default::default() } }
+        }
+
+        /// Signed in once with "Connect" before: the token `a1` is good for a week.
+        fn signed_in() -> Test {
+            let t = Test::new(Login::default());
+            let (access, refresh) = t.world.borrow_mut().issue();
+            let login = Login { client_id: CLIENT_ID.into(), access_token: access, refresh_token: refresh, expires: START + WEEK, user: "Max".into(), app: "Phone call".into() };
+            Test { session: Session::with(Box::new(Pretend { world: t.world.clone(), notes: t.notes.clone() }), login), ..t }
+        }
+
+        fn step(&mut self) -> Duration {
+            self.session.step(&self.s)
+        }
+
+        /// A round with orders from the page; returns what was published in between.
+        fn round(&mut self, orders: &[Order]) -> Vec<Report> {
+            let published = RefCell::new(vec![]);
+            self.session.round(&self.s, orders.to_vec(), &|r: &Report| published.borrow_mut().push(r.clone()));
+            published.into_inner()
+        }
+
+        fn phase(&self) -> Phase {
+            self.session.report.phase
+        }
+
+        fn message(&self) -> &str {
+            &self.session.report.message
+        }
+
+        fn later(&self, seconds: u64) {
+            self.notes.borrow_mut().now += seconds;
+        }
+
+        fn commands(&self) -> Vec<String> {
+            self.world.borrow().commands().into_iter().map(str::to_string).collect()
+        }
+
+        fn activities(&self) -> Vec<Value> {
+            self.world.borrow().activities().into_iter().cloned().collect()
+        }
+
+        fn forget_commands(&self) {
+            self.world.borrow_mut().sent.clear();
+        }
+
+        fn in_call_with_anna(&self, channel: &str) {
+            self.world.borrow_mut().channel = json!({"id": channel, "type": 1, "name": "", "voice_states": [
+                {"user": {"id": ME, "username": "max"}},
+                {"user": {"id": "200", "username": "anna", "global_name": "Anna"}}]});
+        }
+
+        fn in_no_call(&self) {
+            self.world.borrow_mut().channel = Value::Null;
+        }
+    }
+
+    #[test]
+    fn discord_is_not_running() {
+        let mut t = Test::signed_in();
+        t.world.borrow_mut().running = false;
+        assert_eq!(t.step(), WAIT);
+        assert_eq!((t.phase(), t.message()), (Phase::DiscordMissing, "Discord isn't running – waiting for the Discord app"));
+        assert_eq!(t.session.report.heard, None);
+        // Discord starts: the program signs in with the saved token by itself and looks.
+        t.world.borrow_mut().running = true;
+        assert_eq!(t.step(), POLL);
+        assert_eq!(t.commands(), ["AUTHENTICATE", "GET_SELECTED_VOICE_CHANNEL"]);
+        assert_eq!((t.phase(), t.message()), (Phase::Ready, "Connected – you're not in a call"));
+        assert_eq!(t.session.report.heard.as_deref(), Some("not in a call or voice chat"));
+        assert_eq!((t.session.report.user.as_str(), t.session.report.app.as_str()), ("Max", "Phone call"));
+        // Signed in on this connection: the next step only asks.
+        t.forget_commands();
+        t.step();
+        assert_eq!(t.commands(), ["GET_SELECTED_VOICE_CHANNEL"]);
+        assert_eq!(t.world.borrow().opened, 2, "one connection, kept");
+    }
+
+    #[test]
+    fn never_asks_by_itself() {
+        let mut t = Test::new(Login::default());
+        for _ in 0..3 {
+            assert_eq!(t.step(), WAIT);
+        }
+        assert_eq!((t.phase(), t.message()), (Phase::SignedOut, "Not connected – click “Connect” on the program's page"));
+        assert!(t.commands().is_empty(), "no AUTHORIZE without a click on Connect: {:?}", t.commands());
+        assert!(t.world.borrow().requests.is_empty());
+        assert_eq!(t.session.report.heard, None, "nothing heard while signed out");
+    }
+
+    #[test]
+    fn the_client_id_is_refused() {
+        let mut t = Test::signed_in();
+        t.s.client_id = "999".into();
+        assert_eq!(t.step(), WAIT);
+        assert_eq!((t.phase(), t.message()), (Phase::Failed, "Discord reports: Invalid Client ID (code 4000)"));
+        assert_eq!(t.session.report.health(), Health::Bad);
+        // The same error again is logged only once.
+        t.step();
+        assert_eq!(t.notes.borrow().logged, ["Discord reports: Invalid Client ID (code 4000)"]);
+        assert!(t.session.conn.is_none());
+    }
+
+    #[test]
+    fn connect_shows_and_clears_the_call() {
+        let mut t = Test::new(Login::default());
+        t.world.borrow_mut().chatty = true;
+        t.s.client_id = format!(" {CLIENT_ID} ");
+        let published = t.round(&[Order::Connect]);
+        // While Discord asks, the page says what to do.
+        assert_eq!(published.len(), 1);
+        assert_eq!((published[0].phase, published[0].message.as_str()), (Phase::Asking, "Please click “Authorize” in Discord …"));
+        // Then the step in the same round already looks.
+        assert_eq!(t.commands(), ["AUTHORIZE", "AUTHENTICATE", "GET_SELECTED_VOICE_CHANNEL"]);
+        assert_eq!(t.world.borrow().requests, ["code:code1"]);
+        assert_eq!(t.phase(), Phase::Ready);
+        assert!(t.activities().is_empty(), "nothing to clear yet");
+        // The sign-in is saved – for the client id without blanks, the token's end in Unix seconds.
+        let saved = t.notes.borrow().saved.last().cloned().unwrap();
+        assert_eq!(saved, Login { client_id: CLIENT_ID.into(), access_token: "a1".into(), refresh_token: "r1".into(), expires: START + WEEK, user: "Max".into(), app: "Phone call".into() });
+        assert_eq!(t.notes.borrow().logged, ["connected to Discord as Max"]);
+
+        // A call: the activity counts from now, without the user himself among the names.
+        t.in_call_with_anna("c1");
+        t.step();
+        assert_eq!(t.activities().len(), 1);
+        assert_eq!(t.activities()[0]["activity"], json!({"type": 0, "status_display_type": 2, "details": "In a call", "timestamps": {"start": START}}));
+        assert_eq!((t.phase(), t.message()), (Phase::InCall, "Showing: In a call"));
+        assert_eq!(t.session.report.heard.as_deref(), Some("Private call with Anna"));
+        // The same call a minute later: nothing sent again (Discord allows only few changes).
+        t.later(60);
+        t.step();
+        t.step();
+        assert_eq!(t.activities().len(), 1);
+        // A different call: counts anew.
+        t.in_call_with_anna("c2");
+        t.step();
+        assert_eq!(t.activities()[1]["activity"]["timestamps"]["start"], START + 60);
+        // Out of the call: cleared once.
+        t.in_no_call();
+        t.step();
+        t.step();
+        assert_eq!(t.activities().len(), 3);
+        assert_eq!(t.activities()[2], json!({"pid": std::process::id()}), "no activity = cleared");
+        assert_eq!((t.phase(), t.message()), (Phase::Ready, "Connected – you're not in a call"));
+        assert_eq!(t.world.borrow().opened, 1);
+    }
+
+    #[test]
+    fn server_names_are_asked_once() {
+        let mut t = Test::signed_in();
+        t.s.place = true;
+        t.world.borrow_mut().guilds.insert("7".into(), "My server".into());
+        t.world.borrow_mut().channel = json!({"id": "9", "type": 2, "name": "General", "guild_id": "7", "voice_states": [
+            {"user": {"id": ME, "username": "max"}}, {"user": {"id": "200", "username": "anna"}}]});
+        t.step();
+        t.step();
+        assert_eq!(t.commands().iter().filter(|c| *c == "GET_GUILD").count(), 1);
+        assert_eq!(t.activities()[0]["activity"]["state"], "My server · General · 2 people");
+        assert_eq!(t.session.report.heard.as_deref(), Some("Voice chat My server · General – with anna"));
+        // A server Discord tells no name of: just no name, no error – and not asked again either.
+        t.world.borrow_mut().channel = json!({"id": "10", "type": 2, "name": "Lobby", "guild_id": "8"});
+        t.step();
+        t.step();
+        assert_eq!(t.commands().iter().filter(|c| *c == "GET_GUILD").count(), 2);
+        assert_eq!(t.phase(), Phase::InCall);
+        assert_eq!(t.activities().last().unwrap()["activity"]["state"], "Lobby · alone");
+    }
+
+    #[test]
+    fn settings_change_during_a_call() {
+        let mut t = Test::signed_in();
+        t.in_call_with_anna("c1");
+        t.step();
+        t.later(100);
+        // Switched off: cleared; the call itself is still followed.
+        t.s.call_status = false;
+        t.step();
+        assert_eq!(t.activities().last().unwrap(), &json!({"pid": std::process::id()}));
+        assert_eq!((t.phase(), t.message()), (Phase::Ready, "Paused – shows nothing in Discord"));
+        assert_eq!(t.session.report.heard.as_deref(), Some("Private call with Anna"));
+        // On again: the duration still counts from the start of the call.
+        t.s.call_status = true;
+        t.step();
+        assert_eq!(t.activities().last().unwrap()["activity"]["timestamps"]["start"], START);
+        // Only servers: a call is not shown.
+        t.s.show_for = ShowFor::Servers;
+        t.step();
+        assert_eq!((t.phase(), t.message()), (Phase::Ready, "In a call – not shown due to settings"));
+        // A changed text is sent at once.
+        t.s.show_for = ShowFor::Both;
+        t.s.text_call = "On the phone".into();
+        t.step();
+        assert_eq!(t.activities().last().unwrap()["activity"]["details"], "On the phone");
+        assert_eq!(t.activities().len(), 5, "shown, cleared, shown, cleared, shown");
+    }
+
+    #[test]
+    fn a_token_that_ends_soon_is_renewed_first() {
+        let mut t = Test::signed_in();
+        t.session.login.expires = START + DAY - 1;
+        t.step();
+        assert_eq!(t.world.borrow().requests, ["refresh:r1"]);
+        assert_eq!(t.world.borrow().sent[0].1, json!({"access_token": "a2"}), "signed in with the new token");
+        let saved = t.notes.borrow().saved.last().cloned().unwrap();
+        assert_eq!((saved.access_token.as_str(), saved.refresh_token.as_str(), saved.expires), ("a2", "r2", START + WEEK));
+        assert_eq!(t.phase(), Phase::Ready);
+        assert!(!t.commands().contains(&"AUTHORIZE".to_string()));
+
+        // More than a day left: not renewed.
+        let mut t = Test::signed_in();
+        t.session.login.expires = START + DAY + 1;
+        t.step();
+        assert!(t.world.borrow().requests.is_empty());
+        assert_eq!(t.phase(), Phase::Ready);
+        // Ended long ago (a PC that was off for weeks): renewed.
+        let mut t = Test::signed_in();
+        t.session.login.expires = START - 30 * DAY;
+        t.step();
+        assert_eq!(t.world.borrow().requests, ["refresh:r1"]);
+        assert_eq!(t.phase(), Phase::Ready);
+    }
+
+    #[test]
+    fn a_token_discord_refuses_is_renewed() {
+        let mut t = Test::signed_in();
+        t.world.borrow_mut().tokens.clear(); // revoked in Discord, though not ended
+        t.step();
+        assert_eq!(t.commands(), ["AUTHENTICATE", "AUTHENTICATE", "GET_SELECTED_VOICE_CHANNEL"]);
+        assert_eq!(t.world.borrow().requests, ["refresh:r1"]);
+        assert_eq!(t.phase(), Phase::Ready);
+        assert!(t.notes.borrow().logged[0].starts_with("Discord refused the token (Invalid access token)"));
+    }
+
+    #[test]
+    fn a_refresh_discord_com_refuses_needs_connect() {
+        let mut t = Test::signed_in();
+        t.world.borrow_mut().revoked = true;
+        t.session.login.expires = START + 60;
+        assert_eq!(t.step(), WAIT);
+        assert_eq!((t.phase(), t.message()), (Phase::SignedOut, "Not connected – click “Connect” on the program's page"));
+        assert_eq!(t.notes.borrow().logged, ["refreshing the token: discord.com refuses the login: Invalid \"code\" in request."]);
+        assert!(t.session.login.access_token.is_empty());
+        assert!(t.commands().is_empty(), "the refused token is not even tried");
+        // From then on nothing is tried until Connect.
+        t.step();
+        assert_eq!(t.world.borrow().requests.len(), 1);
+        // Connect helps.
+        t.world.borrow_mut().revoked = false;
+        t.round(&[Order::Connect]);
+        assert_eq!(t.phase(), Phase::Ready);
+    }
+
+    #[test]
+    fn no_internet_for_the_renewal() {
+        // The token ends soon but still works: it is used, the renewal waits.
+        let mut t = Test::signed_in();
+        t.world.borrow_mut().internet = false;
+        t.session.login.expires = START + 3600;
+        t.step();
+        assert_eq!(t.phase(), Phase::Ready);
+        assert_eq!(t.session.login.access_token, "a1", "kept");
+        assert_eq!(t.notes.borrow().logged.len(), 1);
+
+        // The token no longer works: "discord.com cannot be reached", not "click Connect".
+        let mut t = Test::signed_in();
+        t.world.borrow_mut().internet = false;
+        t.world.borrow_mut().tokens.clear();
+        t.session.login.expires = START - 1;
+        assert_eq!(t.step(), WAIT);
+        assert_eq!((t.phase(), t.message()), (Phase::Offline, "discord.com cannot be reached – the sign-in is renewed as soon as the internet is back"));
+        assert_eq!(t.session.login.refresh_token, "r1", "the refresh token is kept for later");
+        assert_eq!(t.notes.borrow().logged.iter().filter(|l| l.starts_with("refreshing")).count(), 1, "the two tries of one step are logged once");
+        // The internet is back: the next step renews and signs in, without asking.
+        t.world.borrow_mut().internet = true;
+        t.step();
+        assert_eq!(t.phase(), Phase::Ready);
+        assert_eq!(t.session.login.access_token, "a2");
+        assert!(!t.commands().contains(&"AUTHORIZE".to_string()));
+    }
+
+    #[test]
+    fn the_connection_breaks_during_a_call() {
+        let mut t = Test::signed_in();
+        t.in_call_with_anna("c1");
+        t.step();
+        t.world.borrow_mut().hang_up_on = Some("GET_SELECTED_VOICE_CHANNEL");
+        assert_eq!(t.step(), WAIT);
+        assert_eq!(t.phase(), Phase::DiscordMissing);
+        assert!(t.session.conn.is_none() && t.session.call.is_none() && t.session.shown.is_none());
+        // Discord is back (restarted): signed in again with the saved token, the activity sent again.
+        t.world.borrow_mut().hang_up_on = None;
+        t.later(30);
+        t.forget_commands();
+        t.step();
+        assert_eq!(t.commands(), ["AUTHENTICATE", "GET_SELECTED_VOICE_CHANNEL", "SET_ACTIVITY"]);
+        assert_eq!(t.activities()[0]["activity"]["timestamps"]["start"], START + 30, "the call counts anew");
+        assert_eq!(t.phase(), Phase::InCall);
+
+        // Discord closes the connection while setting the activity (it quits).
+        t.later(5); // the new call's start differs – otherwise its activity would equal the old one, nothing to send
+        t.in_call_with_anna("c2");
+        t.world.borrow_mut().close_on = Some("SET_ACTIVITY");
+        t.step();
+        assert_eq!(t.phase(), Phase::DiscordMissing);
+        assert_eq!(t.world.borrow().opened, 2);
+    }
+
+    #[test]
+    fn discord_reports_an_error() {
+        let mut t = Test::signed_in();
+        t.world.borrow_mut().refuse = Some(("GET_SELECTED_VOICE_CHANNEL", 4006, "Not authenticated or invalid scope"));
+        assert_eq!(t.step(), WAIT);
+        assert_eq!((t.phase(), t.message()), (Phase::Failed, "Discord reports: Not authenticated or invalid scope (code 4006)"));
+        assert!(t.session.conn.is_none(), "connected anew next time");
+        t.world.borrow_mut().refuse = None;
+        t.step();
+        assert_eq!(t.phase(), Phase::Ready);
+        assert_eq!(t.world.borrow().opened, 2);
+    }
+
+    #[test]
+    fn another_client_id() {
+        let mut t = Test::signed_in();
+        t.step();
+        t.world.borrow_mut().client_ids.push("456".into());
+        t.s.client_id = "456".into();
+        t.forget_commands();
+        t.step();
+        assert_eq!(t.world.borrow().opened, 2, "a connection of its own for the new id");
+        assert_eq!(t.session.conn.as_ref().unwrap().client_id, "456");
+        assert_eq!(t.phase(), Phase::SignedOut, "the sign-in belongs to the old id");
+        assert!(t.commands().is_empty());
+    }
+
+    #[test]
+    fn connect_goes_wrong() {
+        // Without credentials.
+        let mut t = Test::new(Login::default());
+        t.s.client_secret = "  ".into();
+        t.session.authorize(&t.s, &|_| {});
+        assert_eq!((t.phase(), t.message()), (Phase::Setup, "Client ID and Client Secret are missing (the program's page, setup)"));
+        // Discord does not run.
+        let mut t = Test::new(Login::default());
+        t.world.borrow_mut().running = false;
+        t.session.authorize(&t.s, &|_| panic!("nothing to publish"));
+        assert_eq!((t.phase(), t.message()), (Phase::DiscordMissing, "Discord isn't running – start the Discord app first"));
+        // Discord does not know the client id.
+        let mut t = Test::new(Login::default());
+        t.s.client_id = "999".into();
+        t.session.authorize(&t.s, &|_| {});
+        assert_eq!((t.phase(), t.message()), (Phase::Failed, "Discord rejects the Client ID: Invalid Client ID"));
+
+        // The user clicks "Cancel": the reason stays on the page until the next Connect; the connection stays.
+        let mut t = Test::new(Login::default());
+        t.world.borrow_mut().authorizes = false;
+        t.round(&[Order::Connect]);
+        assert_eq!(t.phase(), Phase::Failed);
+        assert!(t.message().starts_with("Connecting failed: OAuth2 Error: access_denied"), "{}", t.message());
+        t.step();
+        assert!(t.message().starts_with("Connecting failed"));
+        assert_eq!(t.world.borrow().opened, 1);
+        t.world.borrow_mut().authorizes = true;
+        t.round(&[Order::Connect]);
+        assert_eq!(t.phase(), Phase::Ready);
+        assert_eq!(t.session.connect_error, None);
+
+        // discord.com refuses the code (a wrong secret): nothing is saved.
+        let mut t = Test::new(Login::default());
+        t.s.client_secret = "wrong".into();
+        t.round(&[Order::Connect]);
+        assert!(t.message().contains("invalid_client"), "{}", t.message());
+        assert!(t.notes.borrow().saved.is_empty());
+        // No internet: the connection to Discord is closed (made anew next time).
+        let mut t = Test::new(Login::default());
+        t.world.borrow_mut().internet = false;
+        t.session.authorize(&t.s, &|_| {});
+        assert!(t.session.conn.is_none());
+        assert_eq!(t.session.connect_error.as_deref(), Some("discord.com cannot be reached: no internet"));
+        // Discord quits while it asks.
+        let mut t = Test::new(Login::default());
+        t.world.borrow_mut().hang_up_on = Some("AUTHORIZE");
+        t.session.authorize(&t.s, &|_| {});
+        assert!(t.session.conn.is_none() && t.session.connect_error.is_some());
+        assert!(t.notes.borrow().logged[0].starts_with("connecting failed: "));
+    }
+
+    #[test]
+    fn sign_out_and_credentials_removed() {
+        let mut t = Test::signed_in();
+        t.in_call_with_anna("c1");
+        t.step();
+        t.forget_commands();
+        t.round(&[Order::SignOut]);
+        // The sign-in is forgotten (the client id stays), the connection closed – with it the activity.
+        assert_eq!(t.notes.borrow().saved.last().unwrap(), &Login { client_id: CLIENT_ID.into(), ..Default::default() });
+        assert_eq!(t.world.borrow().opened, 2);
+        assert_eq!(t.phase(), Phase::SignedOut);
+        assert!(t.commands().is_empty(), "no AUTHORIZE, no AUTHENTICATE");
+        assert_eq!(t.session.report.user, "");
+
+        // Credentials removed while connected: the connection is closed, setup is missing.
+        let mut t = Test::signed_in();
+        t.step();
+        t.s.client_secret.clear();
+        assert_eq!(t.step(), WAIT);
+        assert_eq!((t.phase(), t.message()), (Phase::Setup, "Setup missing – instructions on the program's page"));
+        assert!(t.session.conn.is_none());
+    }
+
+    #[test]
+    fn health_of_every_phase() {
+        let health = |phase| Report { phase, ..Report::starting() }.health();
+        assert_eq!([Phase::Ready, Phase::InCall].map(health), [Health::Ok; 2]);
+        assert_eq!(health(Phase::Failed), Health::Bad);
+        for phase in [Phase::Starting, Phase::Setup, Phase::DiscordMissing, Phase::SignedOut, Phase::Offline, Phase::Asking] {
+            assert_eq!(health(phase), Health::Warn, "{phase:?}");
+        }
+    }
+
+    #[test]
+    fn the_settings_file() {
+        // The names in the file stay as they are – a renamed field would lose the user's setting.
+        let v = serde_json::to_value(Settings::default()).unwrap();
+        let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys.len(), 12);
+        for key in ["client_id", "client_secret", "call_status", "show_for", "text_call", "text_server", "names", "place", "count", "duration", "kind", "beside_name"] {
+            assert!(keys.contains(&key), "{key}");
+        }
+        assert_eq!(v["show_for"], "both");
+        assert_eq!(serde_json::to_value(ShowFor::Servers).unwrap(), "servers");
+        // Missing fields get their default; what is there is kept.
+        assert_eq!(serde_json::from_str::<Settings>("{}").unwrap(), Settings::default());
+        let s: Settings = serde_json::from_str(r#"{"show_for": "calls", "names": true}"#).unwrap();
+        assert_eq!(s, Settings { show_for: ShowFor::Calls, names: true, ..Default::default() });
+
+        // Loaded the way the kit loads it: a value that does not fit falls back alone.
+        let file = std::env::temp_dir().join(format!("discord-plus-test-{}.json", std::process::id()));
+        std::fs::write(&file, "\u{feff}{\"client_id\": \"1\", \"show_for\": \"everything\", \"kind\": \"three\", \"count\": false, \"newer\": 1}").unwrap();
+        let loaded = kit::settings::Settings::<Settings>::load(&file).value;
+        std::fs::write(&file, "{ broken").unwrap();
+        let broken = kit::settings::Settings::<Settings>::load(&file).value;
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(loaded, Settings { client_id: "1".into(), count: false, ..Default::default() });
+        assert_eq!(broken, Settings::default());
+        // Odd numbers that do fit the type are caught later, by `activity` (KINDS, BESIDE_NAME).
+
+        // Credentials of blanks are none.
+        assert!(!Settings { client_id: " ".into(), client_secret: "x".into(), ..Default::default() }.has_credentials());
+        assert!(Settings { client_id: " 1 ".into(), client_secret: "x".into(), ..Default::default() }.has_credentials());
+    }
+
+    #[test]
+    fn the_login_file() {
+        let login = Login { client_id: "1".into(), access_token: "a".into(), refresh_token: "r".into(), expires: 5, user: "Max".into(), app: "App".into() };
+        assert_eq!(read_login(&serde_json::to_string_pretty(&login).unwrap()), login);
+        assert_eq!(read_login(r#"{"access_token": "a"}"#), Login { access_token: "a".into(), ..Default::default() }, "missing fields are empty");
+        for broken in ["", "{", "null", "[]", r#"{"expires": "soon"}"#] {
+            assert_eq!(read_login(broken), Login::default(), "{broken:?}");
+        }
     }
 }
