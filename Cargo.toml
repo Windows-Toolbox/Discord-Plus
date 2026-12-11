@@ -18,7 +18,8 @@ description = { de = "Erweiterungen für Discord. Call-Status: zeigt „Im Call�
 
 [dependencies]
 # The shared library of the Windows Toolbox, compiled in (from its main branch).
-kit = { package = "toolbox-kit", git = "https://github.com/Windows-Toolbox/Toolbox" }
+# `window`: the settings page in a window of its own when no Toolbox is there (DESIGN.md 4.4).
+kit = { package = "toolbox-kit", git = "https://github.com/Windows-Toolbox/Toolbox", features = ["window"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 

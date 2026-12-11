@@ -16,8 +16,9 @@ Presence, “Playing …”); everybody sees it who otherwise sees what you play
 Add the folder in the Toolbox (**Add program…**, or **Get programs**). Everything else – the one-time setup with
 its step-by-step instructions, what is shown, the preview – is on the program's page there.
 
-Without the Toolbox the program runs too: a double-click starts it, and after a moment it shows a tray icon of its
-own (status, “Show call status”, Start with Windows, Check for updates, Quit). Its settings then stand in `data\settings.json`.
+The program shows a tray icon of its own, with and without the Toolbox (status, “Show call status”, Settings,
+Start with Windows, Check for updates, Quit) – a double-click on the exe starts it. **Settings** opens its page in
+the Toolbox if it runs; otherwise the same page opens in a small window of its own.
 
 - Works only with the Discord app on this PC (not in the browser).
 - The program never asks in Discord by itself – only “Connect” on its page does. Nothing pops up mid-game.
