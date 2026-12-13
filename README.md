@@ -90,7 +90,8 @@ Python version, which was still valid – so Connect and renewing the token have
   connection; a length over 16 MB counts as a broken connection (new)
 - ◐ AUTHORIZE (scopes `rpc`, `identify`) → code → token at discord.com (`redirect_uri` `http://localhost`) →
   AUTHENTICATE; the user's id (to leave them out of the list), display name (else user name) and the app's name
-  are kept in `data\login.json` (AUTHENTICATE with a kept token: by hand ✔)
+  are kept in `data\login.json` (AUTHENTICATE with a kept token: by hand ✔); the file is put in place only once it is
+  on the disk, so a power cut does not cost the sign-in (✔ test)
 - ✔ reading discord.com's answers: token, refusal with Discord's reason, a broken answer, an answer without token
 - ◐ the user agent: the Python version sent `windows-toolbox discord_plus (…, 1.0)` because Cloudflare in front of
   discord.com sometimes blocked Python's default one; the kit sends `windows-toolbox`. Shows at the first Connect.
@@ -98,7 +99,8 @@ Python version, which was still valid – so Connect and renewing the token have
   the old one; Discord's “no” (expired, revoked) clears the token → “Connect” again
 - ↻ no internet while renewing: the Python version said “Discord is not running” (wrong); this one keeps the
   token and tries it, and when that old token has expired too, it says “discord.com cannot be reached – the
-  sign-in is renewed as soon as the internet is back” (✔ test; ◐ with a real cable pulled)
+  sign-in is renewed as soon as the internet is back” (✔ test; ◐ with a real cable pulled). The log says it once,
+  not at every try (✔ test)
 - ✔ GET_SELECTED_VOICE_CHANNEL every 3 s; GET_GUILD (timeout 5) once per server for its name – no name, no
   problem; SET_ACTIVITY with the program's pid, only on a change (Discord allows 5 changes in 20 s); none = cleared
   (by hand: a server voice chat and a private call shown, cleared after leaving)

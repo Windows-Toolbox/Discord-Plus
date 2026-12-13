@@ -24,13 +24,13 @@ mod activity;
 mod discord;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kit::app::{self, Program, Runtime};
 use kit::page::Builder;
 use kit::proto::{Health, MenuEntry, Status, Tray};
-use kit::{process, t};
+use kit::{file, process, t};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -132,11 +132,24 @@ fn login_file() -> PathBuf {
     app::data_dir().join("login.json")
 }
 
-fn save_login(login: &Login) {
-    let file = login_file();
-    let written = std::fs::create_dir_all(app::data_dir()).and_then(|_| std::fs::write(&file, serde_json::to_string_pretty(login).unwrap_or_default()));
+/// Never half a file, even if the PC goes off meanwhile (`file::write`) – that would mean "Connect" again.
+fn save_login(file: &Path, login: &Login) {
+    let written = file::write(file, serde_json::to_string_pretty(login).unwrap_or_default().as_bytes());
     if let Err(e) = written {
         app::log(&format!("the sign-in could not be saved: {e}"));
+    }
+}
+
+/// The saved sign-in. No file is none, and one that stays locked by another program counts as none too.
+fn load_login(file: &Path) -> Login {
+    match file::read(file) {
+        Ok(text) => read_login(&text),
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                app::log(&format!("the sign-in could not be read: {e}"));
+            }
+            Login::default()
+        }
     }
 }
 
@@ -172,7 +185,7 @@ impl Outside for Real {
     }
 
     fn save_login(&mut self, login: &Login) {
-        save_login(login);
+        save_login(&login_file(), login);
     }
 
     fn log(&mut self, text: &str) {
@@ -369,7 +382,8 @@ struct Session {
     me: Option<String>,
     /// Why the last "Connect" failed (stays until the next one).
     connect_error: Option<String>,
-    /// The last renewal of the token found no internet (discord.com could not be reached).
+    /// The last renewal of the token found no internet (discord.com could not be reached). Stays until the program
+    /// is signed in or discord.com answers – so the log says it once, not at every try.
     offline: bool,
     /// guild id → name (Discord is asked once per server).
     servers: BTreeMap<String, String>,
@@ -385,8 +399,7 @@ struct Session {
 
 impl Session {
     fn new() -> Session {
-        let login = std::fs::read_to_string(login_file()).map(|s| read_login(&s)).unwrap_or_default();
-        Session::with(Box::new(Real), login)
+        Session::with(Box::new(Real), load_login(&login_file()))
     }
 
     fn with(outside: Box<dyn Outside>, login: Login) -> Session {
@@ -464,6 +477,7 @@ impl Session {
 
     fn signed_in_as(&mut self, answer: &Value) {
         self.signed_in = true;
+        self.offline = false;
         self.connect_error = None;
         let user = &answer["user"];
         self.me = user["id"].as_str().map(str::to_string);
@@ -479,10 +493,11 @@ impl Session {
     /// Signs in with the saved token – renewed first if it ends within a day or Discord refuses it.
     /// `Ok(false)`: "Connect" is needed.
     fn sign_in(&mut self, s: &Settings) -> Result<bool, Error> {
-        self.offline = false;
         if self.login.client_id != s.client_id.trim() || self.login.access_token.is_empty() {
+            self.offline = false;
             return Ok(false);
         }
+        let known = self.offline;
         if self.login.expires.saturating_sub(self.outside.now()) < 24 * 3600 && !self.refresh(s) && self.login.access_token.is_empty() {
             return Ok(false);
         }
@@ -492,7 +507,11 @@ impl Session {
                 self.signed_in_as(&answer);
                 return Ok(true);
             }
-            Err(Error::Discord { message, .. }) => self.outside.log(&format!("Discord refused the token ({message}) – it is renewed")),
+            Err(Error::Discord { message, .. }) => {
+                if !known {
+                    self.outside.log(&format!("Discord refused the token ({message}) – it is renewed"));
+                }
+            }
             Err(gone) => return Err(gone),
         }
         if !self.refresh(s) {
@@ -1151,6 +1170,37 @@ mod tests {
         assert!(!t.commands().contains(&"AUTHORIZE".to_string()));
     }
 
+    /// Without internet a step comes every 15 s, for hours: the log says it once, and once more the next time.
+    #[test]
+    fn no_internet_is_logged_once() {
+        let mut t = Test::signed_in();
+        t.world.borrow_mut().internet = false;
+        t.world.borrow_mut().tokens.clear();
+        t.session.login.expires = START - 1;
+        t.step();
+        let once = t.notes.borrow().logged.clone();
+        assert!(once.iter().any(|l| l.starts_with("refreshing the token")) && once.iter().any(|l| l.starts_with("Discord refused the token")), "{once:?}");
+        for _ in 0..5 {
+            t.step();
+            assert_eq!(t.phase(), Phase::Offline);
+        }
+        assert_eq!(t.notes.borrow().logged, once, "nothing new to say");
+        assert_eq!(t.world.borrow().requests.len(), 12, "still tried at every step");
+        // Back, signed in – and gone again later: that is news.
+        t.world.borrow_mut().internet = true;
+        t.step();
+        assert_eq!(t.phase(), Phase::Ready);
+        t.world.borrow_mut().internet = false;
+        t.world.borrow_mut().tokens.clear();
+        t.session.disconnect();
+        t.session.login.expires = START - 1;
+        t.step();
+        assert_eq!(t.notes.borrow().logged.iter().filter(|l| l.starts_with("refreshing the token")).count(), 2);
+        // Signing out ends it: "click Connect", not "waiting for the internet".
+        t.round(&[Order::SignOut]);
+        assert_eq!(t.phase(), Phase::SignedOut);
+    }
+
     #[test]
     fn the_connection_breaks_during_a_call() {
         let mut t = Test::signed_in();
@@ -1320,6 +1370,30 @@ mod tests {
         // Credentials of blanks are none.
         assert!(!Settings { client_id: " ".into(), client_secret: "x".into(), ..Default::default() }.has_credentials());
         assert!(Settings { client_id: " 1 ".into(), client_secret: "x".into(), ..Default::default() }.has_credentials());
+    }
+
+    /// Saved and read back, the folder made if needed – and a file another program holds for a moment is waited for.
+    #[test]
+    fn the_login_is_saved_whole() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("discord-plus-login-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("data").join("login.json");
+        assert_eq!(load_login(&file), Login::default(), "no file, no sign-in");
+        for token in ["first", "second"] {
+            let login = Login { client_id: "1".into(), access_token: token.into(), ..Default::default() };
+            save_login(&file, &login);
+            assert_eq!(load_login(&file), login);
+        }
+        assert_eq!(std::fs::read_dir(file.parent().unwrap()).unwrap().count(), 1, "nothing left beside it");
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            drop(held);
+        });
+        assert_eq!(load_login(&file).access_token, "second");
+        release.join().unwrap();
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
